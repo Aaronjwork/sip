@@ -240,26 +240,86 @@ pub fn build_authorization_url(
     }
 }
 
+/// Windows: ShellExecuteW("open", url) from shell32 — hands the URL straight to the
+/// default browser without a shell in between. Returns an HINSTANCE whose value is
+/// > 32 on success, <= 32 is an error code (documented ShellExecute return contract).
+#[cfg(windows)]
+unsafe fn shell_execute_open(url_utf16_nul: &[u16]) -> isize {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> *mut std::ffi::c_void;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    // "open\0" — the shell verb that opens an http(s) URL in the default browser.
+    const VERB: [u16; 5] = [0x6f, 0x70, 0x65, 0x6e, 0];
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            VERB.as_ptr(),
+            url_utf16_nul.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    }
+}
+
+/// UTF-16 (NUL-terminated) copy of an authorization URL for Win32 wide-char APIs.
+/// Kept platform-independent so the `&`-preservation contract can be unit-tested everywhere.
+fn oauth_url_wide(url: &str) -> Vec<u16> {
+    url.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn open_system_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg(url)
-        .status()
-        .context("无法打开系统浏览器")?;
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .status()
-        .context("无法打开系统浏览器")?;
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open")
-        .arg(url)
-        .status()
-        .context("无法打开系统浏览器")?;
-    if !status.success() {
-        return Err(anyhow!("无法打开系统浏览器完成授权"));
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .context("无法打开系统浏览器")?;
+        if !status.success() {
+            return Err(anyhow!("无法打开系统浏览器完成授权"));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        // Regression (#48): `cmd /C start "" <url>` fed the URL through cmd.exe's parser,
+        // which split it at every unescaped `&`, so OpenAI received only
+        // `client_id=dynamic_agent_client` and answered invalid_authorize_request.
+        // ShellExecuteW takes the URL as one wide string — no shell, no quoting, `&` stays intact.
+        let wide = oauth_url_wide(url);
+        let result = unsafe { shell_execute_open(&wide) };
+        if result <= 32 {
+            return Err(anyhow!(
+                "无法打开系统浏览器完成授权（ShellExecuteW 返回 {result}）"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .context("无法打开系统浏览器")?;
+        if !status.success() {
+            return Err(anyhow!("无法打开系统浏览器完成授权"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows, unix)))]
+    {
+        let _ = url;
+        Err(anyhow!("当前系统不支持自动打开浏览器"))
+    }
 }
 
 fn parse_query_params(raw_query: &str) -> HashMap<String, Vec<String>> {
@@ -1100,6 +1160,42 @@ mod tests {
         );
         assert!(or.starts_with("https://openrouter.ai/auth?"));
         assert!(or.contains("key_label=Sip"));
+    }
+
+    /// #48: the Windows launcher must hand the browser the whole authorize URL,
+    /// `&`-separated callback/state/PKCE params included. The old `cmd /C start`
+    /// path split at `&` and only `client_id` survived.
+    #[test]
+    fn browser_launch_url_keeps_every_query_param_intact() {
+        let url = build_authorization_url(
+            OAuthKind::ChatGpt,
+            "http://127.0.0.1:4321/auth/callback",
+            "state-abc",
+            "challenge-xyz",
+            "nonce-1",
+            "urn:uuid:1234",
+            None,
+        );
+        let wide = oauth_url_wide(&url);
+        assert_eq!(*wide.last().unwrap(), 0u16, "NUL-terminated for Win32");
+        assert_eq!(wide.iter().filter(|&&c| c == 0).count(), 1, "no stray NUL inside");
+        let round_trip = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(round_trip, url);
+        // Every `&`-joined parameter that the OAuth flow depends on is still there.
+        for key in [
+            "client_id=",
+            "redirect_uri=",
+            "state=",
+            "code_challenge=",
+            "code_challenge_method=S256",
+        ] {
+            assert!(round_trip.contains(key), "missing {key}");
+        }
+        assert_eq!(
+            round_trip.matches('&').count(),
+            url.matches('&').count(),
+            "& count unchanged"
+        );
     }
 
     #[test]
