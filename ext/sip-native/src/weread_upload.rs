@@ -148,12 +148,9 @@ fn build_http_client(timeout_secs: u64) -> Result<Client> {
 }
 
 fn load_creds(state: &SipState) -> Option<WeReadWebCreds> {
-    let raw = state
-        .local_keys
-        .lock()
-        .get(SESSION_KEY_SLOT)
-        .cloned()
-        .or_else(|| state.reload_local_api_key(SESSION_KEY_SLOT))?;
+    // 回读本机配置会再次取 local_keys 锁，必须先释放内存锁（否则同线程二次加锁自死锁）。
+    let cached = state.local_keys.lock().get(SESSION_KEY_SLOT).cloned();
+    let raw = cached.or_else(|| state.reload_local_api_key(SESSION_KEY_SLOT))?;
     let creds: WeReadWebCreds = serde_json::from_str(&raw).ok()?;
     creds.valid().then_some(creds)
 }
